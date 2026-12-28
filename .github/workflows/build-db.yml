@@ -1,0 +1,107 @@
+name: Build Entertainment Database
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-db:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir numpy
+
+      - name: Download IMDb public datasets (parallel)
+        run: |
+          mkdir -p imdb tmdb
+          printf '%s\n' \
+            name.basics.tsv.gz \
+            title.basics.tsv.gz \
+            title.ratings.tsv.gz \
+            title.principals.tsv.gz \
+            title.crew.tsv.gz \
+            title.episode.tsv.gz | \
+          xargs -P 6 -I {} bash -c '
+            echo "Downloading {}..."
+            curl -fsSL --retry 3 -o "imdb/{}" "https://datasets.imdbws.com/{}"
+          '
+          ls -lh imdb/
+
+      - name: Download latest TMDB daily person_ids export
+        run: |
+          FOUND=0
+          for offset in 0 1 2 3; do
+            D=$(date -u -d "$offset days ago" +"%m_%d_%Y")
+            URL="https://files.tmdb.org/p/exports/person_ids_${D}.json.gz"
+            if curl -fsSL --retry 2 -o "tmdb/person_ids_${D}.json.gz" "$URL"; then
+              echo "Downloaded person_ids_${D}.json.gz"
+              FOUND=1
+              break
+            else
+              rm -f "tmdb/person_ids_${D}.json.gz"
+            fi
+          done
+          if [ "$FOUND" -ne 1 ]; then
+            echo "Failed to download TMDB person_ids export" >&2
+            exit 1
+          fi
+          ls -lh tmdb/
+
+      - name: Download TMDB Movies (Hugging Face) & TV dataset (Release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL --retry 3 -o "tmdb/TMDB_movie_dataset_v11.csv" \
+            "https://huggingface.co/datasets/ada-datadruids/full_tmdb_movies_dataset/resolve/main/TMDB_movie_dataset_v11.csv" &
+          P1=$!
+          curl -fsSL --retry 3 -o "tmdb/TMDB_IMDB_Movies_Dataset.csv" \
+            "https://huggingface.co/datasets/HenryWaltson/TMDB-IMDB-Movies-Dataset/resolve/main/TMDB%20%20IMDB%20Movies%20Dataset.csv" &
+          P2=$!
+          gh release download data-inputs -p "TMDB_tv_dataset_v3.csv.zip" -D tmdb/ || echo "Optional TV zip not found"
+          wait $P1
+          wait $P2
+          ls -lh tmdb/
+
+      - name: Build entertainment.db
+        run: |
+          python build_entertainment_db.py | tee build_summary.txt
+
+      - name: Verify lookups (Arnold Schwarzenegger, Robert Downey Jr., Clint Eastwood)
+        run: |
+          {
+            echo ""
+            echo "=== VERIFICATION TESTS ==="
+            python lookup_face.py --tmdb-id 1100 --limit 10
+            python lookup_face.py --tmdb-id 3223 --limit 10
+            python lookup_face.py --tmdb-id 190 --limit 10
+          } | tee -a build_summary.txt
+
+      - name: Clean raw downloads and compress entertainment.db
+        run: |
+          rm -rf imdb tmdb
+          gzip -4 -c entertainment.db > entertainment.db.gz
+          ls -lh entertainment.db entertainment.db.gz
+
+      - name: Publish entertainment.db.gz to GitHub Release (latest-db)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest-db >/dev/null 2>&1; then
+            gh release upload latest-db entertainment.db.gz build_summary.txt --clobber
+          else
+            gh release create latest-db entertainment.db.gz build_summary.txt \
+              --title "Latest Entertainment Database" \
+              --notes "Built automatically by GitHub Actions linking 578,532 face_index.npz TMDB person IDs with IMDb & TMDB movies, TV shows, characters, and IMDb/TMDB links."
+          fi

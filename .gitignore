@@ -1,0 +1,10 @@
+imdb/
+tmdb/
+*.db
+*.db.gz
+*.npz
+*.tsv.gz
+*.csv
+build_summary.txt
+__pycache__/
+*.pyc
